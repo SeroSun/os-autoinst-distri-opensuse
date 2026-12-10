@@ -15,13 +15,14 @@ use testapi;
 use utils;
 use base 'opensusebasetest';
 use File::Basename;
-use Utils::Backends 'is_pvm';
+use Utils::Backends qw(is_pvm is_qemu);
 use serial_terminal 'select_serial_terminal';
 use power_action_utils qw(power_action prepare_system_shutdown);
 use filesystem_utils 'format_partition';
 use version_utils 'is_public_cloud';
 use Kernel::block_dev 'attach_loop_device';
 use bugzilla;
+use autotest 'query_isotovideo';
 
 # Paths on the SUT, shared by the xfstests test modules
 our $TEST_WRAPPER = '/opt/wrapper.sh';
@@ -58,6 +59,9 @@ our @EXPORT = qw(
   copy_all_log
   reload_loop_device
   recover_after_crash
+  has_snapshots
+  mkfs_options
+  format_xfstests_dev
   umount_xfstests_dev
   config_debug_option
   check_bugzilla_status
@@ -391,7 +395,73 @@ sub reload_loop_device {
     my $scratch_amount = script_output("ls $INST_DIR/scratch_dev* | wc -l", 60, type_command => 1, proceed_on_failure => 1);
     attach_loop_device("$INST_DIR/scratch_dev$_") foreach (1 .. $scratch_amount);
     script_run('losetup -a');
-    format_partition("$INST_DIR/test_dev", $fstype);
+    # Overlay runs on a base file system, see partition.pm
+    my $filesystem = $fstype eq 'overlay' ? get_var('XFSTESTS_OVERLAY_BASE_FS', 'xfs') : $fstype;
+    format_xfstests_dev("$INST_DIR/test_dev", $filesystem);
+}
+
+=head2 mkfs_options
+
+Return the mkfs options for TEST_DEV and SCRATCH_DEV of this test suite, as
+(xfstests variable, value for xfstests, options for mkfs). Return an empty
+list for the default options.
+
+=cut
+
+sub mkfs_options {
+    my ($filesystem) = @_;
+    my $test = get_required_var('TEST');
+    if ($filesystem eq 'xfs') {
+        # The first match wins, e.g. reflink_1024 before reflink
+        my @xfs = (
+            [reflink_1024 => '-m reflink=1,rmapbt=1, -i sparse=1, -b size=1024'],
+            [reflink_normapbt => '-m reflink=1,rmapbt=0, -i sparse=1'],
+            [reflink => '-m reflink=1,rmapbt=1, -i sparse=1'],
+            [nocrc_512 => '-m crc=0,reflink=0,rmapbt=0, -i sparse=0, -b size=512'],
+            [nocrc => '-m crc=0,reflink=0,rmapbt=0, -i sparse=0'],
+            [logdev => '-m crc=1,reflink=0,rmapbt=0, -i sparse=0 -lsize=100m'],
+            [bigtime => '-m bigtime=1'],
+        );
+        foreach my $option (@xfs) {
+            return ('XFS_MKFS_OPTIONS', $option->[1], "-f $option->[1]") if index($test, $option->[0]) != -1;
+        }
+    }
+    # XFSTEST_MKFS_OPTION: options for mkfs.btrfs, e.g. 4k block size: -f -s 4k -n 16k
+    elsif ($filesystem eq 'btrfs' && (my $option = get_var('XFSTEST_MKFS_OPTION'))) {
+        return ('BTRFS_MKFS_OPTIONS', $option, $option);
+    }
+    elsif ($filesystem eq 'ocfs2') {
+        my $option = '--fs-features=local --fs-feature-level=max-features';
+        return ('MKFS_OPTIONS', $option, $option);
+    }
+    return ();
+}
+
+=head2 format_xfstests_dev
+
+Format a test or scratch device with the mkfs options of this test suite. With
+config => 1, also write the options to local.config for xfstests.
+
+=cut
+
+sub format_xfstests_dev {
+    my ($part, $filesystem, %args) = @_;
+    my ($var, $value, $options) = mkfs_options($filesystem);
+    format_partition($part, $filesystem, $options ? (options => $options) : ());
+    script_run("echo 'export $var=\"$value\"' >> $INST_DIR/local.config") if $var && $args{config};
+}
+
+=head2 has_snapshots
+
+Return true if openQA can load a snapshot of the SUT after a failed subtest.
+The SUT of public cloud tests is a cloud instance, which a snapshot does not
+restore.
+
+=cut
+
+sub has_snapshots {
+    return 0 if is_public_cloud;
+    return query_isotovideo('backend_can_handle', {function => 'snapshots'}) ? 1 : 0;
 }
 
 =head2 recover_after_crash
@@ -401,34 +471,63 @@ on public cloud), saves kdump data when enabled and reloads loop devices so that
 the next subtest starts from a clean environment. Used by test_run.
 $cloud_instance is only used on public cloud.
 
+With responsive => 1, the SUT still runs commands but its I/O can hang, so a
+normal reboot can hang while it unmounts the file systems. Reboot with sysrq
+then, which does not wait for the I/O.
+
 =cut
 
 sub recover_after_crash {
-    my ($self, $test, $fstype, $enable_kdump, $cloud_instance) = @_;
+    my ($self, $test, $fstype, $enable_kdump, $cloud_instance, %args) = @_;
     my ($category, $num) = split(/\//, $test);
     if (is_public_cloud) {
         $cloud_instance->softreboot();
     }
     else {
         prepare_system_shutdown;
-        reset_consoles if check_var('DESKTOP', 'textmode');
-        if (check_var('VIRTIO_CONSOLE', '1')) {
-            power_action('reboot');
+        if ($args{responsive}) {
+            # The sync is asynchronous and does not block the shell. On qemu,
+            # wait until the reboot clears the screen of the old boot.
+            my $sysrq = sub { type_string("echo s > /proc/sysrq-trigger; sleep 5; echo b > /proc/sysrq-trigger\n") };
+            is_qemu ? wait_screen_change(\&$sysrq, 60) : $sysrq->();
+            power_action('reboot', observe => 1, keepconsole => 1);
         }
         else {
-            # Sync all file systems before the hard reboot. This keeps the logs
-            # that copy_all_log wrote before the crash. The sync is asynchronous,
-            # thus wait some seconds before the reboot.
-            send_key 'alt-sysrq-s';
-            sleep 5;
-            send_key 'alt-sysrq-b';
+            reset_consoles if check_var('DESKTOP', 'textmode');
+            unless (check_var('VIRTIO_CONSOLE', '1')) {
+                # Sync all file systems before the hard reboot, if the SUT can
+                # still do it. This keeps the test logs. The sync is
+                # asynchronous, thus wait some seconds before the reboot.
+                send_key 'alt-sysrq-s';
+                sleep 5;
+            }
+            if (is_qemu) {
+                # A hard reset works on a crashed SUT and with all consoles
+                wait_screen_change(sub { power('reset') }, 60);
+            }
+            elsif (check_var('VIRTIO_CONSOLE', '1')) {
+                power_action('reboot');
+            }
+            else {
+                send_key 'alt-sysrq-b';
+            }
         }
         reconnect_mgmt_console if is_pvm;
-        check_var('DESKTOP', 'textmode') ? $self->wait_boot_textmode : $self->wait_boot;
+        if (is_qemu && check_var('DESKTOP', 'textmode')) {
+            # The boot loader menu of the test images does not wait. Connect
+            # the consoles again, the reboot reset the virtio console.
+            $self->wait_boot_textmode(ready_time => 300);
+            reset_consoles;
+        }
+        else {
+            # Handles the boot loader menu, s390x and pvm
+            $self->wait_boot(textmode => check_var('DESKTOP', 'textmode'));
+        }
         select_serial_terminal();
     }
-    # Save kdump data to KDUMP_DIR if not set "NO_KDUMP=1"
-    if ($enable_kdump) {
+    # Save kdump data to KDUMP_DIR if not set "NO_KDUMP=1". A responsive SUT
+    # did not crash, so it has no kdump data.
+    if ($enable_kdump && !$args{responsive}) {
         unless (save_kdump($test, $KDUMP_DIR, vmcore => 1, kernel => 1, debug => 1)) {
             # If no kdump data found, write warning to log
             script_run("echo 'Warning: $test crashed SUT but has no kdump data' >> $LOG_DIR/$category/$num");
@@ -501,10 +600,20 @@ sub test_run {
         $test_duration = time() - $test_start;
     };
     if ($@) {
+        # The SUT does not respond: it crashed or hangs
         $test_status = 'FAILED';
         $test_duration = time() - $test_start;
-        copy_all_log($category, $num, $fstype, $raw_dump, $scratch_dev, $scratch_dev_pool, 1);
+        if (has_snapshots) {
+            # openQA loads the last snapshot after the failed module. Do not
+            # run commands on the SUT, they only time out.
+            push @_worker_status_log, test_name($test) . " ... ... $test_status (${test_duration}s)";
+            $self->{sut_unresponsive} = 1;
+            record_info('SUT hangs', "The SUT does not respond after $test. openQA loads the last snapshot for the next subtest.", result => 'fail');
+            die "$test: the SUT does not respond\n";
+        }
+        record_info('SUT hangs', "The SUT does not respond after $test. Reboot it so that the next subtest starts clean.", result => 'fail');
         recover_after_crash($self, $test, $fstype, $enable_kdump, $cloud_instance);
+        copy_all_log($category, $num, $fstype, $raw_dump, $scratch_dev, $scratch_dev_pool, 1);
     }
     else {
         $status_num = script_output("tail -n 1 $LOG_DIR/subtest_result_num", 120, type_command => 1, proceed_on_failure => 1);
@@ -520,7 +629,15 @@ sub test_run {
             # test. Other values: wrapper error, e.g. 11 for an unknown output.
             $test_status = 'FAILED';
             $test_timeout = 1 if $status_num == 124 || $status_num == 137;
-            copy_all_log($category, $num, $fstype, $raw_dump, $scratch_dev, $scratch_dev_pool, 0);
+            # Hung I/O can make the log commands fail, still recover then
+            eval { copy_all_log($category, $num, $fstype, $raw_dump, $scratch_dev, $scratch_dev_pool, 0) };
+            record_info('Log copy', "Collecting the logs of $test failed: $@", result => 'fail') if $@;
+            if ($test_timeout && !has_snapshots) {
+                # A process of the stopped test can hang and keep the test
+                # devices busy. No snapshot cleans up the SUT, so reboot it.
+                record_info('Timeout', "$test was stopped after XFSTESTS_TIMEOUT. Reboot the SUT so that a hung process does not break the next subtest.", result => 'fail');
+                recover_after_crash($self, $test, $fstype, $enable_kdump, $cloud_instance, responsive => 1);
+            }
         }
     }
     # Add test status to STATUS_LOG file
